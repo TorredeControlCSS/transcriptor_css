@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Transcriptor de Planillas de Mudanza — Torre de Control CEDIS</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.3.0/exceljs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <style>
   :root{
     --azul:#1e5a9e; --azul-osc:#0C447C; --bg:#ececec;
@@ -130,8 +131,8 @@
 
 <div class="wrap">
 
-  <!-- CONFIG -->
-  <div class="panel">
+  <!-- CONFIG (oculto — valores fijos para uso de secretarías) -->
+  <div class="panel" style="display:none;">
     <h2>Configuración del motor</h2>
     <div class="body">
       <div class="cfg-row">
@@ -170,10 +171,10 @@
   <div class="panel">
     <h2>Imágenes de las planillas</h2>
     <div class="body">
-      <div id="drop">📷 Arrastra aquí las fotos/escaneos de las hojas, o haz clic para seleccionar
-        <div style="font-size:10.5px;font-weight:400;margin-top:5px;color:#666;">JPG · PNG · WEBP — una imagen por hoja. Las páginas se transcriben en orden.</div>
+      <div id="drop">📷 Arrastra aquí las fotos o el PDF de las planillas, o haz clic para seleccionar
+        <div style="font-size:10.5px;font-weight:400;margin-top:5px;color:#666;">JPG · PNG · WEBP · PDF — un PDF se trocea en páginas automáticamente. Todo se transcribe en orden.</div>
       </div>
-      <input id="file" type="file" accept="image/*" multiple hidden>
+      <input id="file" type="file" accept="image/*,application/pdf" multiple hidden>
       <div id="thumbs"></div>
       <div style="margin-top:12px; display:flex; gap:10px; align-items:center;">
         <button id="btnRun" disabled>▶ Transcribir <span id="cnt"></span></button>
@@ -257,18 +258,47 @@ drop.addEventListener('click', ()=>fileInput.click());
 drop.addEventListener('drop', e=>handleFiles(e.dataTransfer.files));
 fileInput.addEventListener('change', e=>handleFiles(e.target.files));
 
+// Configurar worker de pdf.js
+if(window.pdfjsLib){ pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }
+
 function handleFiles(list){
-  [...list].filter(f=>f.type.startsWith('image/')).forEach(f=>{
-    const r = new FileReader();
-    r.onload = ()=>{
-      const dataUrl = r.result;
-      const b64 = dataUrl.split(',')[1];
-      imgs.push({ id:'img'+Date.now()+Math.random().toString(36).slice(2,6),
-                  name:f.name, dataUrl, b64, mime:f.type, status:'' });
-      renderThumbs();
-    };
-    r.readAsDataURL(f);
+  [...list].forEach(f=>{
+    if(f.type === 'application/pdf'){ cargarPDF(f); }
+    else if(f.type.startsWith('image/')){ cargarImagen(f); }
   });
+}
+
+function cargarImagen(f){
+  const r = new FileReader();
+  r.onload = ()=>{
+    const dataUrl = r.result;
+    imgs.push({ id:'img'+Date.now()+Math.random().toString(36).slice(2,6),
+                name:f.name, dataUrl, b64:dataUrl.split(',')[1], mime:f.type, status:'' });
+    renderThumbs();
+  };
+  r.readAsDataURL(f);
+}
+
+async function cargarPDF(f){
+  $('#runState').innerHTML = `<span class="spin"></span> Procesando PDF "${f.name}"…`;
+  try{
+    const buf = await f.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({data:buf}).promise;
+    for(let p=1; p<=pdf.numPages; p++){
+      const page = await pdf.getPage(p);
+      const viewport = page.getViewport({scale:2}); // 2x para legibilidad del manuscrito
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width; canvas.height = viewport.height;
+      await page.render({canvasContext:canvas.getContext('2d'), viewport}).promise;
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      imgs.push({ id:'pdf'+Date.now()+'_'+p, name:`${f.name} · pág ${p}`,
+                  dataUrl, b64:dataUrl.split(',')[1], mime:'image/jpeg', status:'' });
+      renderThumbs();
+    }
+    $('#runState').textContent = `PDF "${f.name}" → ${pdf.numPages} páginas cargadas.`;
+  }catch(err){
+    $('#runState').textContent = `Error leyendo PDF: ${err.message}`;
+  }
 }
 
 function renderThumbs(){
@@ -278,7 +308,7 @@ function renderThumbs(){
     d.innerHTML = `<img src="${im.dataUrl}" alt="">
       <button class="rm" title="Quitar">×</button>
       ${im.status?`<div class="st">${im.status}</div>`:''}
-      <div class="cap">Hoja ${i+1}</div>`;
+      <div class="cap" title="${im.name}">${im.name.length>14?im.name.slice(-13):im.name}</div>`;
     d.querySelector('.rm').onclick = ()=>{ imgs.splice(i,1); renderThumbs(); };
     t.appendChild(d);
   });
@@ -371,6 +401,29 @@ function parseRespuesta(txt){
 // ════════════════════════════════════════════════════════
 //  EJECUTAR (secuencial — respeta orden de hojas)
 // ════════════════════════════════════════════════════════
+// Pausa simple
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+
+// Transcribe una imagen con reintentos (límite de velocidad / red)
+async function transcribirConReintento(im, logln){
+  const MAX = 3;
+  for(let intento=1; intento<=MAX; intento++){
+    try {
+      return await transcribirImagen(im);
+    } catch(err){
+      const msg = err.message || '';
+      const esLimite = /429|HTTP 5\d\d|quota|rate|Failed to fetch|NetworkError/i.test(msg);
+      if(intento < MAX && esLimite){
+        const espera = intento * 8; // 8s, 16s — deja pasar la ventana de 1 min
+        logln(`   ⏳ Reintento ${intento}/${MAX-1} en ${espera}s (${msg.slice(0,60)})`);
+        await sleep(espera*1000);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 $('#btnRun').onclick = async ()=>{
   if(!imgs.length) return;
   $('#btnRun').disabled = true; $('#btnClear').disabled = true;
@@ -378,6 +431,7 @@ $('#btnRun').onclick = async ()=>{
   const logln = m => { log.textContent += m+'\n'; log.scrollTop=log.scrollHeight; };
   rows = [];
   let okPages = 0;
+  const fallidas = [];
 
   for(let i=0;i<imgs.length;i++){
     const im = imgs[i];
@@ -385,25 +439,38 @@ $('#btnRun').onclick = async ()=>{
     $('#runState').innerHTML = `<span class="spin"></span> Transcribiendo hoja ${i+1} de ${imgs.length}…`;
     logln(`Hoja ${i+1} (${im.name}) → enviando a Gemini…`);
     try {
-      const filas = await transcribirImagen(im);
-      filas.forEach(f=>{
-        const row = { _id:'r'+Math.random().toString(36).slice(2,8), _pg:i+1, _conf:{} };
-        CAMPOS.forEach(c=>{
-          const cell = f[c] || {};
-          row[c]   = (cell.v ?? cell.value ?? '').toString();
-          row._conf[c] = typeof cell.c === 'number' ? cell.c : (typeof cell.conf==='number'?cell.conf:1);
+      const filas = await transcribirConReintento(im, logln);
+      if(!filas || !filas.length){
+        im.status='⚠ 0'; fallidas.push({n:i+1,name:im.name,motivo:'sin filas'});
+        logln(`   ⚠ Gemini no devolvió filas (hoja borrosa o vacía)`);
+      } else {
+        filas.forEach(f=>{
+          const row = { _id:'r'+Math.random().toString(36).slice(2,8), _pg:i+1, _conf:{} };
+          CAMPOS.forEach(c=>{
+            const cell = f[c] || {};
+            row[c]   = (cell.v ?? cell.value ?? '').toString();
+            row._conf[c] = typeof cell.c === 'number' ? cell.c : (typeof cell.conf==='number'?cell.conf:1);
+          });
+          rows.push(row);
         });
-        rows.push(row);
-      });
-      im.status = `✓ ${filas.length}`; okPages++;
-      logln(`   ✓ ${filas.length} filas`);
+        im.status = `✓ ${filas.length}`; okPages++;
+        logln(`   ✓ ${filas.length} filas`);
+      }
     } catch(err){
-      im.status = '✗'; logln(`   ✗ ERROR: ${err.message}`);
+      im.status = '✗'; fallidas.push({n:i+1,name:im.name,motivo:err.message});
+      logln(`   ✗ ERROR: ${err.message}`);
     }
     renderThumbs();
+    if(i < imgs.length-1) await sleep(1200); // espaciar para no saturar el límite
   }
 
-  $('#runState').textContent = `Listo — ${rows.length} filas de ${okPages}/${imgs.length} hojas.`;
+  let resumen = `Listo — ${rows.length} filas de ${okPages}/${imgs.length} hojas.`;
+  if(fallidas.length){
+    resumen += `  ⚠ ${fallidas.length} hoja(s) sin leer: ${fallidas.map(f=>f.n).join(', ')}.`;
+    logln(`\n⚠ HOJAS SIN LEER: ${fallidas.map(f=>`#${f.n} (${f.motivo})`).join(' · ')}`);
+    logln(`   Quita las que sí leyeron y vuelve a darle Transcribir solo a las que faltan.`);
+  }
+  $('#runState').textContent = resumen;
   $('#stPages').textContent = okPages;
   $('#btnRun').disabled=false; $('#btnClear').disabled=false;
   $('#resPanel').style.display = rows.length ? 'block' : 'none';
