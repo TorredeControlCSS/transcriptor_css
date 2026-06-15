@@ -26,8 +26,9 @@
   header .logo{
     width:38px; height:38px; background:#fff; border-radius:50%;
     display:flex; align-items:center; justify-content:center;
-    font-weight:bold; color:var(--azul-osc); font-size:11px; flex-shrink:0;
+    overflow:hidden; flex-shrink:0;
   }
+  header .logo img{width:100%; height:100%; object-fit:contain; padding:3px;}
   header h1{font-size:15px; margin:0; font-weight:600;}
   header .sub{font-size:11px; opacity:.8; margin-top:1px;}
   /* ── Layout ── */
@@ -120,7 +121,7 @@
 <body>
 
 <header>
-  <div class="logo">CSS</div>
+  <div class="logo"><img src="icons/icon-192.png" alt="CSS"></div>
   <div>
     <h1>Transcriptor de Planillas de Mudanza</h1>
     <div class="sub">Torre de Control · CEDIS PANAMÁ · Dirección Nacional de Logística</div>
@@ -143,7 +144,7 @@
         </div>
         <div class="fld" id="fldProxy">
           <label>URL del endpoint GAS</label>
-          <input id="proxyUrl" placeholder="https://script.google.com/macros/s/.../exec">
+          <input id="proxyUrl" value="https://script.google.com/macros/s/AKfycbybak6-Y7RRGhR_zDJztalZ2YINQ4UZtsDFC6-lOP71QCYnBIVNlTlUxMvynRgLdEZO3w/exec" placeholder="https://script.google.com/macros/s/.../exec">
         </div>
         <div class="fld" id="fldKey" style="display:none;">
           <label>Gemini API Key</label>
